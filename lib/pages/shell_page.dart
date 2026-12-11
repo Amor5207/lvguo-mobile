@@ -330,6 +330,7 @@ class _ShellPageState extends State<ShellPage> {
     // 手机端：Impeller 真机启用 liquid_glass_widgets 原生 GlassQuality.premium（光学折射 + 镜面高光 + 果冻指示器）
     final activeColor = isFeedDark ? const Color(0xFFA6E86A) : c.accentText;
     final inactiveColor = darkBar ? Colors.white.withValues(alpha: 0.78) : c.t2;
+    final safeBot = MediaQuery.paddingOf(context).bottom;
     final overlayStyle = SystemUiOverlayStyle(
       statusBarColor: Colors.transparent,
       statusBarIconBrightness: darkBar ? Brightness.light : Brightness.dark,
@@ -355,7 +356,7 @@ class _ShellPageState extends State<ShellPage> {
             Positioned(
               left: 0,
               right: 0,
-              bottom: 0,
+              bottom: safeBot,
               child: RepaintBoundary(
                 child: lgw.GlassTabBar.bottom(
                   tabs: List.generate(_tabs.length, (i) {

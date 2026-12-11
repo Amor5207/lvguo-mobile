@@ -18,6 +18,7 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Base64
 import android.util.Rational
+import android.widget.Toast
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -36,6 +37,7 @@ class MainActivity : FlutterActivity() {
     private var methodChannel: MethodChannel? = null
     private var pendingImageResult: MethodChannel.Result? = null
     private var mediaSession: MediaSession? = null
+    private var currentToast: Toast? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -102,6 +104,24 @@ class MainActivity : FlutterActivity() {
                 "installApk" -> {
                     val path = call.argument<String>("path") ?: ""
                     result.success(installApkFile(path))
+                }
+                "showToast" -> {
+                    val message = call.argument<String>("message") ?: ""
+                    val isLong = call.argument<Boolean>("isLong") ?: false
+                    if (message.isNotEmpty()) {
+                        runOnUiThread {
+                            currentToast?.cancel()
+                            currentToast = Toast.makeText(
+                                applicationContext,
+                                message,
+                                if (isLong) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
+                            )
+                            currentToast?.show()
+                        }
+                        result.success(true)
+                    } else {
+                        result.success(false)
+                    }
                 }
                 else -> result.notImplemented()
             }

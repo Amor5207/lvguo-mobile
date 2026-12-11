@@ -121,4 +121,19 @@ class NativeBridge {
     }
     return {'ok': false, 'error': '当前平台暂不支持自动安装'};
   }
+
+  /// 调起系统原生 Toast（Android 原生 Toast.makeText，自动跟随当前系统样式）
+  static Future<bool> showToast(String message, {bool isLong = false}) async {
+    if (message.isEmpty) return false;
+    if (Platform.isAndroid) {
+      try {
+        final ok = await _ch.invokeMethod<bool>('showToast', {
+          'message': message,
+          'isLong': isLong,
+        });
+        return ok ?? false;
+      } catch (_) {}
+    }
+    return false;
+  }
 }
