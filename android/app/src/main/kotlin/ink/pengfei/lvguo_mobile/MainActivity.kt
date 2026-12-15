@@ -30,19 +30,31 @@ import kotlin.math.max
 class MainActivity : FlutterActivity() {
     companion object {
         private const val CHANNEL = "lvguo_mobile/native"
+        private const val UPDATE_EVENT_CHANNEL = "lvguo_mobile/update_events"
         private const val HONGGUO_PKG = "com.phoenix.read"
         private const val REQ_PICK_IMAGE = 10901
+        private const val PREFS_UPDATE = "lvguo_update_prefs"
+        private const val KEY_PENDING_APK = "pending_apk_path"
+        private const val KEY_PENDING_SHA = "pending_apk_sha"
+        private const val KEY_PENDING_AT = "pending_apk_at"
+        private const val PENDING_TTL_MS = 10 * 60 * 1000L
     }
 
     private var methodChannel: MethodChannel? = null
+    private var updateEventChannel: MethodChannel? = null
     private var pendingImageResult: MethodChannel.Result? = null
     private var mediaSession: MediaSession? = null
     private var currentToast: Toast? = null
+    private var isActivityResumed: Boolean = false
+    private var pendingInstallApkPath: String? = null
+    private var pendingInstallSha256: String? = null
+    private var pendingInstallDeferred: Boolean = false
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
         methodChannel = channel
+        updateEventChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, UPDATE_EVENT_CHANNEL)
         channel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "isHongguoInstalled" -> {
@@ -103,7 +115,10 @@ class MainActivity : FlutterActivity() {
                 }
                 "installApk" -> {
                     val path = call.argument<String>("path") ?: ""
-                    result.success(installApkFile(path))
+                    val sha256 = call.argument<String>("sha256")
+                    installApkFileAsync(path, sha256) { res ->
+                        result.success(res)
+                    }
                 }
                 "showToast" -> {
                     val message = call.argument<String>("message") ?: ""
@@ -148,24 +163,170 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun installApkFile(path: String): Map<String, Any> {
-        val file = File(path)
-        if (!file.isFile) return mapOf("ok" to false, "error" to "安装包文件不存在")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
-            try {
-                val intent = Intent(
-                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:$packageName")
-                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                startActivity(intent)
-            } catch (_: Exception) {}
-            return mapOf("ok" to false, "needPermission" to true)
+    private fun savePendingInstall(path: String, sha256: String?) {
+        pendingInstallApkPath = path
+        pendingInstallSha256 = sha256
+        try {
+            // 使用 commit() 同步落盘：Android 8-15 开启「未知来源」权限时会杀掉并重启应用进程
+            getSharedPreferences(PREFS_UPDATE, MODE_PRIVATE).edit()
+                .putString(KEY_PENDING_APK, path)
+                .putString(KEY_PENDING_SHA, sha256 ?: "")
+                .putLong(KEY_PENDING_AT, System.currentTimeMillis())
+                .commit()
+        } catch (_: Exception) {}
+    }
+
+    private fun takePendingInstall(): Pair<String, String?>? {
+        val memPath = pendingInstallApkPath
+        val memSha = pendingInstallSha256
+        if (!memPath.isNullOrBlank()) {
+            clearPendingInstall()
+            return memPath to memSha
         }
+        return try {
+            val sp = getSharedPreferences(PREFS_UPDATE, MODE_PRIVATE)
+            val path = sp.getString(KEY_PENDING_APK, null)
+            val sha = sp.getString(KEY_PENDING_SHA, null)
+            val at = sp.getLong(KEY_PENDING_AT, 0L)
+            clearPendingInstall()
+            if (path.isNullOrBlank() || System.currentTimeMillis() - at > PENDING_TTL_MS) {
+                null
+            } else {
+                path to sha?.ifBlank { null }
+            }
+        } catch (_: Exception) {
+            clearPendingInstall()
+            null
+        }
+    }
+
+    private fun clearPendingInstall() {
+        pendingInstallApkPath = null
+        pendingInstallSha256 = null
+        pendingInstallDeferred = false
+        try {
+            getSharedPreferences(PREFS_UPDATE, MODE_PRIVATE).edit()
+                .remove(KEY_PENDING_APK)
+                .remove(KEY_PENDING_SHA)
+                .remove(KEY_PENDING_AT)
+                .commit()
+        } catch (_: Exception) {}
+    }
+
+    override fun onPause() {
+        isActivityResumed = false
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        isActivityResumed = true
+        val wasDeferred = pendingInstallDeferred
+        val pending = takePendingInstall() ?: return
+        val (pendingPath, pendingSha) = pending
+        if (!wasDeferred && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            // 用户从未知来源设置页返回但未授权：已清理 pending，避免死循环
+            updateEventChannel?.invokeMethod(
+                "onInstallResult",
+                mapOf("ok" to false, "needPermission" to true, "error" to "未允许安装未知来源应用，请开启后重试")
+            )
+            return
+        }
+        val file = File(pendingPath)
+        if (!file.isFile || file.length() <= 0L) return
+        installApkFileAsync(pendingPath, pendingSha) { res ->
+            updateEventChannel?.invokeMethod("onInstallResult", res)
+            if (res["ok"] != true && res["needPermission"] != true) {
+                val err = (res["error"] as? String)?.ifBlank { null } ?: "无法调起安装器"
+                Toast.makeText(applicationContext, err, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun verifyFileSha256(file: File, expectedHex: String): Boolean {
+        return try {
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    md.update(buf, 0, n)
+                }
+            }
+            val actual = md.digest().joinToString("") { "%02x".format(it) }
+            actual.equals(expectedHex.trim(), ignoreCase = true)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun installApkFileAsync(
+        path: String,
+        expectedSha256: String? = null,
+        onDone: (Map<String, Any>) -> Unit
+    ) {
+        val file = File(path)
+        if (!file.isFile || file.length() <= 0L) {
+            onDone(mapOf("ok" to false, "error" to "安装包文件不存在"))
+            return
+        }
+        if (expectedSha256.isNullOrBlank()) {
+            onDone(launchApkInstaller(file, null))
+            return
+        }
+        // 在后台线程校验 SHA-256，避免阻塞主线程造成掉帧或 ANR
+        Thread {
+            val valid = verifyFileSha256(file, expectedSha256)
+            runOnUiThread {
+                if (!valid) {
+                    file.delete()
+                    onDone(mapOf("ok" to false, "error" to "安装包校验失败，请重新下载"))
+                } else {
+                    onDone(launchApkInstaller(file, expectedSha256))
+                }
+            }
+        }.start()
+    }
+
+    private fun launchApkInstaller(file: File, expectedSha256: String?): Map<String, Any> {
+        if (!isActivityResumed) {
+            // Android 10-15 (targetSdk=35) 后台 startActivity 会被 BAL 静默拦截，延迟到回到前台后自动拉起
+            savePendingInstall(file.absolutePath, expectedSha256)
+            pendingInstallDeferred = true
+            return mapOf("ok" to true, "deferred" to true)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            savePendingInstall(file.absolutePath, expectedSha256)
+            val permIntent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName")
+            )
+            val launched = try {
+                // 直接 try/catch 启动且不加 NEW_TASK，避免 Android 11+ resolveActivity 误判并保证返回直接回到本页
+                startActivity(permIntent)
+                true
+            } catch (_: Exception) {
+                try {
+                    startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES))
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            if (launched) {
+                return mapOf("ok" to false, "needPermission" to true)
+            }
+            clearPendingInstall()
+            // 仅当 ROM 彻底裁剪未知来源设置页时，才回退到 ACTION_VIEW 让系统安装器引导授权
+        }
+        clearPendingInstall()
         return try {
             val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, "application/vnd.android.package-archive")
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                clipData = android.content.ClipData.newRawUri("apk", uri)
             }
             startActivity(intent)
             mapOf("ok" to true)

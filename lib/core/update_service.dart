@@ -1,9 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
-import '../widgets/glass.dart';
 import 'native_bridge.dart';
 import 'theme.dart';
 
@@ -17,6 +17,7 @@ class AppUpdateInfo {
   final String notes;
   final bool force;
   final String kind;
+  final int lastFullVersionCode;
 
   const AppUpdateInfo({
     required this.hasUpdate,
@@ -28,6 +29,7 @@ class AppUpdateInfo {
     this.notes = '',
     this.force = false,
     this.kind = 'full',
+    this.lastFullVersionCode = 0,
   });
 }
 
@@ -38,10 +40,14 @@ class UpdateService {
   static const String _baseUrl = 'https://update.pengfei.ink';
   static const String _appId = 'ink.pengfei.lvguo_mobile';
   static const String _channel = 'stable';
+  static const MethodChannel _updateEvents = MethodChannel('lvguo_mobile/update_events');
+  static final RegExp _sha256Re = RegExp(r'^[0-9a-fA-F]{64}$');
 
   String appVersionName = '1.0.0';
   int appVersionCode = 1;
   bool _checkedOnLaunch = false;
+  Future<String>? _activeDownload;
+  int _activeDownloadCode = 0;
 
   Future<void> loadAppVersion() async {
     final info = await NativeBridge.getAppVersion();
@@ -56,29 +62,41 @@ class UpdateService {
     final uri = Uri.parse(
       '$_baseUrl/api/v1/check?app=$_appId&versionCode=$appVersionCode&channel=$_channel',
     );
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     try {
       final req = await client.getUrl(uri);
       req.headers.set(HttpHeaders.acceptHeader, 'application/json');
-      final resp = await req.close().timeout(const Duration(seconds: 8));
+      final resp = await req.close().timeout(const Duration(seconds: 12));
       final body = await resp.transform(utf8.decoder).join();
       if (resp.statusCode != 200) {
-        return const AppUpdateInfo(hasUpdate: false);
+        throw Exception('检查更新失败 (HTTP ${resp.statusCode})');
       }
       final data = jsonDecode(body);
-      if (data is! Map) return const AppUpdateInfo(hasUpdate: false);
+      if (data is! Map) throw Exception('更新响应格式异常');
       final hasUpdate = data['update'] == true;
       if (!hasUpdate) return const AppUpdateInfo(hasUpdate: false);
+      final versionCode = (data['versionCode'] is num) ? (data['versionCode'] as num).toInt() : 0;
+      final size = (data['size'] is num) ? (data['size'] as num).toInt() : 0;
+      final sha256 = (data['sha256'] ?? '').toString().trim();
+      final url = (data['url'] ?? '').toString().trim();
+      final lastFullCode =
+          (data['lastFullVersionCode'] is num) ? (data['lastFullVersionCode'] as num).toInt() : 0;
+      if (versionCode <= appVersionCode ||
+          !url.startsWith('https://') ||
+          !_sha256Re.hasMatch(sha256)) {
+        return const AppUpdateInfo(hasUpdate: false);
+      }
       return AppUpdateInfo(
         hasUpdate: true,
         versionName: (data['versionName'] ?? '').toString(),
-        versionCode: (data['versionCode'] is num) ? (data['versionCode'] as num).toInt() : 0,
-        size: (data['size'] is num) ? (data['size'] as num).toInt() : 0,
-        sha256: (data['sha256'] ?? '').toString(),
-        url: (data['url'] ?? '').toString(),
+        versionCode: versionCode,
+        size: size,
+        sha256: sha256,
+        url: url,
         notes: (data['notes'] ?? '').toString().trim(),
         force: data['force'] == true,
         kind: (data['kind'] ?? 'full').toString(),
+        lastFullVersionCode: lastFullCode,
       );
     } finally {
       client.close(force: true);
@@ -90,46 +108,140 @@ class UpdateService {
     _checkedOnLaunch = true;
     try {
       final info = await checkAppUpdate();
-      if (!info.hasUpdate || info.kind == 'signature' || !context.mounted) return;
+      final isQuietSignature = info.kind == 'signature' && info.lastFullVersionCode <= appVersionCode;
+      if (!info.hasUpdate || isQuietSignature || !context.mounted) return;
       await showUpdateDialog(context, info);
     } catch (_) {}
   }
 
   Future<String> downloadApk(
-    String url, {
+    AppUpdateInfo info, {
+    required void Function(double progress) onProgress,
+  }) {
+    if (_activeDownload != null && _activeDownloadCode == info.versionCode) {
+      return _activeDownload!;
+    }
+    _activeDownloadCode = info.versionCode;
+    final fut = _downloadApkImpl(info, onProgress: onProgress);
+    _activeDownload = fut;
+    fut.whenComplete(() {
+      if (identical(_activeDownload, fut)) {
+        _activeDownload = null;
+        _activeDownloadCode = 0;
+      }
+    });
+    return fut;
+  }
+
+  Future<String> _downloadApkImpl(
+    AppUpdateInfo info, {
     required void Function(double progress) onProgress,
   }) async {
     final dir = await getTemporaryDirectory();
-    final file = File('${dir.path}/lvguo_update.apk');
+    final targetName = 'lvguo_update_${info.versionCode}.apk';
+    final file = File('${dir.path}/$targetName');
+    final part = File('${dir.path}/$targetName.part');
+
+    // 复用已下载且大小完整的同版本安装包，避免授权返回后重复下载
     if (await file.exists()) {
+      final len = await file.length();
+      if (len > 0 && (info.size <= 0 || len == info.size)) {
+        onProgress(1.0);
+        return file.path;
+      }
       await file.delete();
     }
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 12);
+
+    // 清理旧版本残留包
     try {
-      final req = await client.getUrl(Uri.parse(url));
-      final resp = await req.close();
-      if (resp.statusCode != 200) {
-        throw Exception('下载失败 (${resp.statusCode})');
+      await for (final entity in dir.list()) {
+        final name = entity.uri.pathSegments.isNotEmpty ? entity.uri.pathSegments.last : '';
+        if (name.startsWith('lvguo_update') &&
+            name != targetName &&
+            name != '$targetName.part') {
+          await entity.delete();
+        }
       }
-      final total = resp.contentLength;
-      int received = 0;
-      final sink = file.openWrite();
+    } catch (_) {}
+
+    Object? lastErr;
+    for (int attempt = 0; attempt < 3; attempt++) {
+      final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
       try {
-        await for (final chunk in resp) {
-          sink.add(chunk);
-          received += chunk.length;
-          if (total > 0) {
-            onProgress((received / total).clamp(0.0, 1.0));
+        int have = await part.exists() ? await part.length() : 0;
+        if (info.size > 0 && have == info.size) {
+          await part.rename(file.path);
+          onProgress(1.0);
+          return file.path;
+        }
+        if (info.size > 0 && have > info.size) {
+          await part.delete();
+          have = 0;
+        }
+        final req = await client.getUrl(Uri.parse(info.url));
+        if (have > 0) {
+          req.headers.set(HttpHeaders.rangeHeader, 'bytes=$have-');
+        }
+        final resp = await req.close().timeout(const Duration(seconds: 20));
+        if (resp.statusCode == 416) {
+          if (await part.exists()) await part.delete();
+          throw Exception('断点续传范围无效 (416)');
+        }
+        if (resp.statusCode != 200 && resp.statusCode != 206) {
+          throw Exception('下载失败 (HTTP ${resp.statusCode})');
+        }
+        final bool resume = resp.statusCode == 206 && have > 0;
+        if (resume) {
+          final cr = resp.headers.value(HttpHeaders.contentRangeHeader) ?? '';
+          if (!cr.startsWith('bytes $have-')) {
+            if (await part.exists()) await part.delete();
+            throw Exception('断点续传范围不匹配');
           }
+        } else if (await part.exists()) {
+          await part.delete();
+          have = 0;
+        }
+        final int total = info.size > 0
+            ? info.size
+            : (resp.contentLength > 0 ? have + resp.contentLength : -1);
+        int received = have;
+        if (total > 0 && received > 0) {
+          onProgress((received / total).clamp(0.0, 1.0));
+        }
+        final sink = part.openWrite(mode: resume ? FileMode.append : FileMode.write);
+        try {
+          await for (final chunk in resp.timeout(const Duration(seconds: 20))) {
+            sink.add(chunk);
+            received += chunk.length;
+            if (total > 0) {
+              onProgress((received / total).clamp(0.0, 1.0));
+            }
+          }
+        } finally {
+          await sink.close();
+        }
+        final finalLen = await part.length();
+        if (finalLen <= 0 || (info.size > 0 && finalLen > info.size)) {
+          await part.delete();
+          throw Exception('安装包下载异常');
+        }
+        if (info.size > 0 && finalLen < info.size) {
+          // 保留未下完的 .part 以便下一次重试通过 Range 断点续传
+          throw Exception('安装包下载中断，正在重试');
+        }
+        await part.rename(file.path);
+        onProgress(1.0);
+        return file.path;
+      } catch (e) {
+        lastErr = e;
+        if (attempt < 2) {
+          await Future.delayed(Duration(milliseconds: 1500 * (attempt + 1)));
         }
       } finally {
-        await sink.close();
+        client.close(force: true);
       }
-      onProgress(1.0);
-      return file.path;
-    } finally {
-      client.close(force: true);
     }
+    throw Exception(lastErr?.toString().replaceFirst('Exception: ', '') ?? '下载失败，请稍后重试');
   }
 
   Future<void> showUpdateDialog(BuildContext context, AppUpdateInfo info) async {
@@ -144,12 +256,54 @@ class UpdateService {
       return '${mb.toStringAsFixed(1)} MB';
     }
 
-    await showDialog<void>(
-      context: context,
-      barrierDismissible: !info.force,
-      barrierColor: Colors.black.withValues(alpha: c.isDark ? 0.56 : 0.34),
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDlg) => PopScope(
+    void Function(void Function())? dialogSetState;
+    BuildContext? dialogCtx;
+    if (Platform.isAndroid) {
+      _updateEvents.setMethodCallHandler((call) async {
+        if (call.method == 'onInstallResult' && call.arguments is Map) {
+          final res = Map<String, dynamic>.from(call.arguments as Map);
+          final dCtx = dialogCtx;
+          final setDlg = dialogSetState;
+          if (dCtx == null || !dCtx.mounted || setDlg == null) return;
+          if (res['deferred'] == true) {
+            setDlg(() {
+              downloading = false;
+              errorText = '下载完成，返回应用后将自动继续安装';
+            });
+          } else if (res['ok'] == true) {
+            if (!info.force) {
+              Navigator.pop(dCtx);
+            } else {
+              setDlg(() {
+                downloading = false;
+                errorText = null;
+              });
+            }
+          } else if (res['needPermission'] == true) {
+            setDlg(() {
+              downloading = false;
+              errorText = (res['error'] ?? '请在系统设置中允许安装未知来源应用，返回后将自动继续（或再次点击立即更新）').toString();
+            });
+          } else {
+            setDlg(() {
+              downloading = false;
+              errorText = (res['error'] ?? '无法调起安装器').toString();
+            });
+          }
+        }
+      });
+    }
+
+    try {
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: !info.force,
+        barrierColor: Colors.black.withValues(alpha: c.isDark ? 0.56 : 0.34),
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDlg) {
+            dialogCtx = ctx;
+            dialogSetState = setDlg;
+            return PopScope(
           canPop: !info.force && !downloading,
           child: Dialog(
             backgroundColor: Colors.transparent,
@@ -284,19 +438,34 @@ class UpdateService {
                                   });
                                   try {
                                     final path = await downloadApk(
-                                      info.url,
+                                      info,
                                       onProgress: (p) {
                                         if (ctx.mounted) setDlg(() => progress = p);
                                       },
                                     );
-                                    final res = await NativeBridge.installApk(path);
+                                    final res = await NativeBridge.installApk(
+                                      path,
+                                      sha256: info.sha256,
+                                    );
                                     if (!ctx.mounted) return;
-                                    if (res['ok'] == true) {
-                                      if (!info.force) Navigator.pop(ctx);
+                                    if (res['deferred'] == true) {
+                                      setDlg(() {
+                                        downloading = false;
+                                        errorText = '下载完成，返回应用后将自动继续安装';
+                                      });
+                                    } else if (res['ok'] == true) {
+                                      if (!info.force) {
+                                        Navigator.pop(ctx);
+                                      } else {
+                                        setDlg(() {
+                                          downloading = false;
+                                          errorText = null;
+                                        });
+                                      }
                                     } else if (res['needPermission'] == true) {
                                       setDlg(() {
                                         downloading = false;
-                                        errorText = '请在系统设置中允许安装未知来源应用后重试';
+                                        errorText = '请在系统设置中允许安装未知来源应用，返回后将自动继续（或再次点击立即更新）';
                                       });
                                     } else {
                                       setDlg(() {
@@ -337,8 +506,16 @@ class UpdateService {
               ),
             ),
           ),
+        );
+          },
         ),
-      ),
-    );
+      );
+    } finally {
+      dialogCtx = null;
+      dialogSetState = null;
+      if (Platform.isAndroid) {
+        _updateEvents.setMethodCallHandler(null);
+      }
+    }
   }
 }

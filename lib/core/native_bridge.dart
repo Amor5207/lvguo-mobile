@@ -110,10 +110,14 @@ class NativeBridge {
   }
 
   /// 调起系统安装器安装已下载的 APK
-  static Future<Map<String, dynamic>> installApk(String path) async {
+  static Future<Map<String, dynamic>> installApk(String path, {String? sha256}) async {
     if (Platform.isAndroid) {
       try {
-        final res = await _ch.invokeMethod<Map>('installApk', {'path': path});
+        final args = <String, dynamic>{'path': path};
+        if (sha256 != null && sha256.trim().isNotEmpty) {
+          args['sha256'] = sha256.trim();
+        }
+        final res = await _ch.invokeMethod<Map>('installApk', args);
         if (res != null) return Map<String, dynamic>.from(res);
       } catch (e) {
         return {'ok': false, 'error': e.toString()};
